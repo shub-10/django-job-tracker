@@ -3,10 +3,12 @@ from django.http import JsonResponse
 from django.contrib.auth import authenticate, login 
 from .models import User, JobPost, Application
 import json
+from rest_framework.parsers import JSONParser
+from rest_framework.exceptions import ParseError
 from django.views.decorators.http import require_GET, require_POST
 from django.db import IntegrityError
 Allowed_Roles = [User.Role.CANDIDATE, User.Role.RECRUITER]
-
+from .serializers import ApplicationSerializer, JobPostSerializer
 
 def health_check(request) -> JsonResponse:
     return JsonResponse({"status": "ok"})
@@ -79,28 +81,21 @@ def get_job_posts(request) -> JsonResponse:
 @require_role(User.Role.RECRUITER)
 def create_job_post(request) -> JsonResponse:
     try:
-        data = json.loads(request.body)
+        data = JSONParser().parse(request)
+    except ParseError:
+        return JsonResponse({"error":"Invalid JSON Hai"}, status=400)
+    serializer = JobPostSerializer(data = data)
+    
+    if not serializer.is_valid():
+        return JsonResponse({"errors": serializer.errors}, status=400)
 
-        title = data.get("title")
-        company = data.get("company")
-        experience = data.get("experience")
-        description = data.get("description")
-        location = data.get("location")
-        postedBy = request.user
-
-        if not title or not description or not location or not company:
-            return JsonResponse({"error": "Missing required fields"}, status=400)
-        if location.strip().lower() not in JobPost.Location.values:
-            return JsonResponse({"error":"Invalid location"}, status=400)
-        if JobPost.objects.filter(posted_by=postedBy, title=title, company=company, location=location, experience=experience).exists():
-            return JsonResponse({"error":"Job post already exists"}, status=409)
-        
-        jobPost = JobPost.objects.create(title=title, company=company, experience=experience, description=description, location=location, posted_by=postedBy)
-        return JsonResponse({"id":jobPost.id,"message":"Job post created successfully"}, status=201)
+    try:
+        serializer.save()
     except IntegrityError:
-        return JsonResponse({"error":"Job post already exists"}, status=409)
-    except json.JSONDecodeError:
-        return JsonResponse({"error":"Invalid JSON"}, status=400)
+        return JsonResponse({"error": "Job post already exists"}, status=409)
+
+    return JsonResponse(serializer.data, status=201)
+
 
 
 @require_POST
@@ -108,33 +103,27 @@ def create_job_post(request) -> JsonResponse:
 @require_role(User.Role.CANDIDATE)
 def apply_for_job(request, job_post_id) -> JsonResponse:
 
+    jobPost = JobPost.objects.filter(id=job_post_id).first()
+
+    if jobPost is None:
+        return JsonResponse({"error":"Job post not found"}, status=404)
+    if Application.objects.filter(job_post=jobPost, user=request.user).exists():
+        return JsonResponse({"error":"You have already applied for this job"}, status=409)
+
+    serializer = ApplicationSerializer(data = {"job_post": job_post_id,
+    "user": request.user.id,
+    "phone": request.POST.get("phone"),
+    "resume": request.FILES.get("resume")})
+
+    if not serializer.is_valid():
+        return JsonResponse({"errors": serializer.errors}, status=400)
+
     try:
-        jobPost = JobPost.objects.filter(id=job_post_id).first()
-
-        if jobPost is None:
-            return JsonResponse({"error":"Job post not found"}, status=404)
-        if Application.objects.filter(job_post=jobPost, user=request.user).exists():
-            return JsonResponse({"error":"You have already applied for this job"}, status=409)
-
-        phone = request.POST.get("phone")
-        resume = request.FILES.get("resume")
-        if not resume:
-            return JsonResponse({"error":"Resume is required"}, status=400)
-        if resume.content_type != "application/pdf" or not resume.name.endswith(".pdf"):
-            return JsonResponse({"error":"Resume must be a PDF"}, status=400)
-        if resume.size > 10 * 1024 * 1024:
-            return JsonResponse({"error":"Resume is too large"}, status=400)
-        if not phone:
-            return JsonResponse({"error":"Phone is required"}, status=400)
-        if not phone.isdigit():
-            return JsonResponse({"error":"Phone is not a number"}, status=400)
-        if len(phone) != 10:
-            return JsonResponse({"error":"Phone is not a valid number"}, status=400)
-
-        Application.objects.create(job_post=jobPost, user=request.user, phone=phone, resume=resume)
-        return JsonResponse({"message":"Application submitted successfully"}, status=201)
+        serializer.save()       
     except IntegrityError:
         return JsonResponse({"error":"You have already applied for this job"}, status=409)
+    return JsonResponse(serializer.data, status=201)
+
 
 
 @require_GET
